@@ -64,6 +64,9 @@ class YOLODetector:
         if self.helmet_model_path and self.helmet_model_path.is_file():
             try:
                 self.helmet_model = YOLO(str(self.helmet_model_path))
+                classes = self.helmet_model.names
+                if self.helmet_model.task != "detect" or set(classes.values()) != {"helmet", "no_helmet"}:
+                    raise ValueError("El peso de casco debe detectar las clases helmet y no_helmet")
                 self.has_helmet_model = True
             except Exception:
                 self.helmet_model = None

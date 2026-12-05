@@ -214,3 +214,72 @@ Por rigor académico y cumplimiento de las directivas del curso:
 
 * Para detener el dashboard de Streamlit: Presione `Ctrl + C` en la terminal de PowerShell donde se ejecutó `streamlit run`.
 * Para desactivar el entorno virtual: Ejecute el comando `deactivate`.
+
+## 7. Preparar y evaluar la detección de casco
+
+Instala las dependencias con `python -m pip install -r requirements.txt` y verifica con
+`python -m pytest -q`. El detector especializado requiere un peso YOLO de detección con las clases
+`helmet` y `no_helmet`. El modo base funciona con el peso COCO.
+
+1. Exporta imágenes y etiquetas YOLO a carpetas planas. Dibuja una caja ajustada por cabeza. Si se ve
+   un casco puesto, etiqueta `helmet` (clase 0). Si se ve claramente la cabeza descubierta, etiqueta
+   `no_helmet` (clase 1). Para dos ocupantes, dibuja y etiqueta ambas cabezas por separado. Una cabeza
+   parcialmente oculta se etiqueta solo cuando el estado sea inequívoco. Separa los fotogramas ambiguos
+   de los datos de entrenamiento para revisarlos y consérvalos en la evaluación temporal cuando proceda.
+   Un TXT vacío representa una imagen revisada sin objetos de interés.
+2. Crea un CSV con encabezado `image,session,origin,permission,split`. Por ejemplo,
+   `local01_frame0042.jpg,tarapoto_01,local,permiso_equipo_01,train`.
+   Usa el mismo identificador para todos los cuadros y recortes de una grabación. Usa `public` o
+   `local` como origen y registra la licencia o autorización real. Reserva sesiones locales distintas
+   para validación y prueba. Prepara dos manifiestos y directorios, con prueba local idéntica y las
+   mismas sesiones públicas de entrenamiento. En el segundo, añade sesiones locales a `train`.
+3. Ejecuta la partición y la auditoría. Usa un nuevo directorio de salida para cada variante.
+
+   ```powershell
+   python -m scripts.split_dataset_by_video --images-dir <imagenes> --labels-dir <etiquetas> --manifest <manifiesto.csv> --output-dir <salida>
+   python -m scripts.verify_dataset --data-dir <salida>
+   ```
+
+4. Abre `notebooks/01_train_helmet_yolo11.ipynb` en Colab, carga la partición procesada de cada variante
+   en `/content/dataset_helmet` (o cambia la ruta de la celda de configuración)
+   y fija `VARIANT` en `public` o `mixed`. Mantén la semilla y la configuración entre variantes.
+   Ajusta umbrales en validación. Activa `FINAL_TEST` una vez fijados pesos y umbrales para medir AP
+   por clase. Descarga los pesos por separado. Para usar uno en la aplicación, indica su ruta en
+   `helmet.model_path` de `configs/config.yaml`.
+5. Para comparar eventos, crea un JSON de clips locales de prueba como el siguiente. El ejemplo solo
+   describe el formato. Anota una entrada por moto sin casco y varias muestras de su caja en el
+   tiempo. Las cajas usan píxeles a la resolución de inferencia configurada. `manual_count` cuenta
+   cruces de la misma línea y `no_helmet` registra eventos en toda la escena.
+
+   ```json
+   [
+     {
+       "video": "data/raw_videos/prueba_local_01.mp4",
+       "manual_count": 18,
+       "no_helmet": [
+         {"conditions": ["occlusion", "passenger"], "samples": [
+           {"seconds": 2.0, "bbox": [200, 280, 330, 510]},
+           {"seconds": 2.5, "bbox": [220, 310, 350, 540]}
+         ]}
+       ]
+     }
+   ]
+   ```
+
+   ```powershell
+   python -m scripts.evaluate_traffic clips.json --public-weights models/helmet_public.pt --mixed-weights models/helmet_mixed.pt --output data/output/evaluation.json
+   ```
+
+   El informe empareja una alerta con una anotación de la misma moto cuando el IoU de cajas es al
+   menos 0.50 y la diferencia temporal es de hasta 0.5 s. Un segundo aviso para el mismo evento
+   queda como falso positivo. El JSON identifica falsos positivos y omisiones para revisarlos por
+   distancia, oclusión, iluminación y acompañantes. Ajusta la densidad de muestras y el criterio
+   temporal en validación antes de abrir la prueba.
+
+Para un archivo con hora fiable de captura, añade `--capture-start "2026-12-04T08:00:00-05:00"`
+a la CLI o ingresa ese dato en Streamlit. Si falta, los cruces y alertas tienen tiempo transcurrido.
+El cumplimiento del panel se calcula por motocicleta rastreada entre decisiones confirmadas por
+el algoritmo. La revisión humana de una alerta se conserva por separado. Los registros anteriores
+siguen disponibles, aunque carezcan de las nuevas evaluaciones o del tiempo de video.
+
+Consulta [el resumen académico y el guion de demostración](docs/evaluacion_ia.md).

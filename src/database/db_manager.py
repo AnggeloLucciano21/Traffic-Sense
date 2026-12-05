@@ -91,8 +91,47 @@ class DatabaseManager:
             )
         """)
 
+        cursor.execute("BEGIN IMMEDIATE")
+        for table in ("conteos_vehiculares", "alertas_infraccion"):
+            columns = {row["name"] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            if "video_segundos" not in columns:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN video_segundos REAL")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS evaluaciones_casco (
+                sesion_id INTEGER NOT NULL REFERENCES sesiones_monitoreo(sesion_id),
+                track_id INTEGER NOT NULL,
+                estado TEXT NOT NULL CHECK (estado IN ('con_casco', 'sin_casco', 'indeterminado')),
+                PRIMARY KEY (sesion_id, track_id)
+            )
+        """)
         conn.commit()
         conn.close()
+
+    def save_helmet_decisions(self, session_id: int, decisions: Dict[int, str]) -> None:
+        conn = self.get_connection()
+        try:
+            with conn:
+                conn.executemany("""
+                    INSERT INTO evaluaciones_casco (sesion_id, track_id, estado)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(sesion_id, track_id) DO UPDATE SET estado = excluded.estado
+                    WHERE evaluaciones_casco.estado != 'sin_casco'
+                      AND excluded.estado != 'indeterminado'
+                """, ((session_id, track_id, state) for track_id, state in decisions.items()))
+        finally:
+            conn.close()
+
+    def get_helmet_kpis(self, sesion_id: Optional[int] = None) -> Dict[str, int]:
+        query = "SELECT estado, COUNT(*) FROM evaluaciones_casco"
+        params = ()
+        if sesion_id is not None:
+            query += " WHERE sesion_id = ?"
+            params = (sesion_id,)
+        conn = self.get_connection()
+        try:
+            return dict(conn.execute(query + " GROUP BY estado", params).fetchall())
+        finally:
+            conn.close()
 
     def start_session(
         self,
@@ -145,8 +184,9 @@ class DatabaseManager:
 
         cursor.execute("""
             INSERT INTO conteos_vehiculares (
-                sesion_id, fecha, hora, hora_franja, camara, track_id, tipo_vehiculo, sentido, confianza
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                sesion_id, fecha, hora, hora_franja, camara, track_id, tipo_vehiculo, sentido, confianza,
+                video_segundos
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             conteo.get("sesion_id"),
             conteo.get("fecha", datetime.now().strftime("%Y-%m-%d")),
@@ -156,7 +196,8 @@ class DatabaseManager:
             conteo.get("track_id"),
             conteo.get("tipo_vehiculo", "car"),
             conteo.get("sentido", "Entrada"),
-            conteo.get("confianza", 1.0)
+            conteo.get("confianza", 1.0),
+            conteo.get("video_segundos")
         ))
 
         conteo_id = cursor.lastrowid
@@ -173,8 +214,8 @@ class DatabaseManager:
             INSERT INTO alertas_infraccion (
                 sesion_id, fecha, hora, camara, track_id, tipo_vehiculo,
                 clasificacion_casco, ocupantes_detectados, confianza,
-                cuadros_confirmados, ruta_evidencia, estado_revision, es_dato_simulado
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cuadros_confirmados, ruta_evidencia, estado_revision, es_dato_simulado, video_segundos
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             alerta.get("sesion_id"),
             alerta.get("fecha", datetime.now().strftime("%Y-%m-%d")),
@@ -188,7 +229,8 @@ class DatabaseManager:
             alerta.get("cuadros_confirmados", 1),
             alerta.get("ruta_evidencia", ""),
             alerta.get("estado_revision", "Pendiente"),
-            alerta.get("es_dato_simulado", 0)
+            alerta.get("es_dato_simulado", 0),
+            alerta.get("video_segundos")
         ))
 
         alerta_id = cursor.lastrowid
@@ -247,18 +289,22 @@ class DatabaseManager:
             "cumplimiento_pct": round(cumplimiento_pct, 1)
         }
 
-    def get_hourly_counts(self, sesion_id: Optional[int] = None) -> pd.DataFrame:
+    def get_hourly_counts(self, sesion_id: Optional[int] = None, *, elapsed: bool = False) -> pd.DataFrame:
         """Devuelve un DataFrame de conteos agrupados por franja horaria y tipo de vehículo."""
         conn = self.get_connection()
-        query = """
-            SELECT hora_franja, tipo_vehiculo, COUNT(*) as cantidad
+        bucket = "CAST(video_segundos / 60 AS INTEGER)" if elapsed else "hora_franja"
+        query = f"""
+            SELECT {bucket} AS hora_franja, tipo_vehiculo, COUNT(*) as cantidad
             FROM conteos_vehiculares
+            WHERE {"video_segundos IS NOT NULL" if elapsed else "hora_franja != ''"}
         """
+        params = ()
         if sesion_id is not None:
-            query += f" WHERE sesion_id = {sesion_id}"
-        query += " GROUP BY hora_franja, tipo_vehiculo ORDER BY hora_franja ASC"
+            query += " AND sesion_id = ?"
+            params = (sesion_id,)
+        query += f" GROUP BY {bucket}, tipo_vehiculo ORDER BY {bucket} ASC"
 
-        df = pd.read_sql_query(query, conn)
+        df = pd.read_sql_query(query, conn, params=params)
         conn.close()
         return df
 

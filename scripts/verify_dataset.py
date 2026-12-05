@@ -7,7 +7,7 @@ y balance de instancias por clase. Genera reporte formateado para el informe aca
 import argparse
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict
 
 
 def verify_yolo_dataset(dataset_dir: str | Path) -> Dict[str, Any]:
@@ -27,6 +27,7 @@ def verify_yolo_dataset(dataset_dir: str | Path) -> Dict[str, Any]:
         lbl_dir = base_path / "labels" / split
 
         if not img_dir.is_dir() or not lbl_dir.is_dir():
+            report["errors"].append(f"Faltan directorios para {split}")
             continue
 
         images = [f for f in img_dir.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png")]
@@ -58,13 +59,20 @@ def verify_yolo_dataset(dataset_dir: str | Path) -> Dict[str, Any]:
                     w = float(parts[3])
                     h = float(parts[4])
 
-                    if not (0.0 <= xc <= 1.0 and 0.0 <= yc <= 1.0 and 0.0 <= w <= 1.0 and 0.0 <= h <= 1.0):
-                        split_errors.append(f"{lbl_file.name}:{line_idx} - coordenadas fuera del rango [0.0, 1.0]")
+                    if cls_id not in (0, 1):
+                        split_errors.append(f"{lbl_file.name}:{line_idx} - clase desconocida: {cls_id}")
+                        continue
+                    if not (w > 0 and h > 0 and 0 <= xc-w/2 < xc+w/2 <= 1 and 0 <= yc-h/2 < yc+h/2 <= 1):
+                        split_errors.append(f"{lbl_file.name}:{line_idx} - caja inválida o fuera de la imagen")
+                        continue
 
                     split_classes[cls_id] += 1
                     report["class_distribution"][cls_id] += 1
                 except ValueError:
                     split_errors.append(f"{lbl_file.name}:{line_idx} - valores numéricos corruptos")
+
+        if set(split_classes) != {0, 1}:
+            split_errors.append(f"{split} debe contener anotaciones válidas de ambas clases")
 
         report["splits"][split] = {
             "images": len(images),
@@ -107,4 +115,4 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", type=str, default="data/processed")
     args = parser.parse_args()
 
-    verify_yolo_dataset(args.data_dir)
+    raise SystemExit(bool(verify_yolo_dataset(args.data_dir)["errors"]))

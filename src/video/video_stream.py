@@ -90,6 +90,11 @@ class VideoStream:
             yield frame_idx, frame
             frame_idx += 1
 
+    def elapsed_seconds(self, frame_idx: int) -> float:
+        """Prefiere el tiempo del decodificador cuando el backend lo informa."""
+        milliseconds = self.cap.get(cv2.CAP_PROP_POS_MSEC) if self.cap is not None else 0
+        return milliseconds / 1000 if milliseconds > 0 else frame_idx / self.original_fps
+
     def release(self) -> None:
         """Libera los recursos del dispositivo o archivo de video."""
         if self.cap is not None:

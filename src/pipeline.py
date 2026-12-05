@@ -11,7 +11,7 @@ Integra de extremo a extremo:
 """
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import time
 from typing import Any, Dict, Generator, Optional, Tuple
@@ -87,7 +87,7 @@ class TrafficSensePipeline:
             head_roi_ratio=hlm_cfg.get("head_roi_ratio", 0.35),
             window_size_frames=hlm_cfg.get("window_size_frames", 8),
             min_confirm_frames=hlm_cfg.get("min_confirm_frames", 5),
-            model_available=status_info["available"],
+            model_available=self.detector.has_helmet_model,
             default_status=status_info["status"]
         )
 
@@ -116,7 +116,8 @@ class TrafficSensePipeline:
         source: str | int | Path,
         save_db: bool = True,
         output_video_path: Optional[str | Path] = None,
-        max_frames: Optional[int] = None
+        max_frames: Optional[int] = None,
+        capture_start: Optional[datetime] = None,
     ) -> Generator[Tuple[np.ndarray, Dict[str, Any]], None, None]:
         """
         Generador principal: procesa un video cuadro a cuadro y entrega
@@ -124,10 +125,13 @@ class TrafficSensePipeline:
         """
         self.reset_state()
         source_str = str(source)
+        if source_str.isdecimal() and not Path(source_str).is_file():
+            source = int(source_str)
+        prerecorded = not isinstance(source, int) and not source_str.startswith(("rtsp://", "http://", "https://"))
 
         if save_db:
             self.active_session_id = self.db.start_session(
-                nombre_fuente=Path(source_str).name if isinstance(source_str, str) else f"Cam_{source_str}",
+                nombre_fuente=f"Cam_{source}" if isinstance(source, int) else Path(source_str).name,
                 camara=self.camera_name,
                 modelo_usado=f"{self.detector.vehicle_model_path.name} ({'Casco Activo' if self.detector.has_helmet_model else 'SIN_MODELO_CASCO'})",
                 tracker_usado="ByteTrack"
@@ -158,7 +162,9 @@ class TrafficSensePipeline:
                     if max_frames and frame_count >= max_frames:
                         break
 
-                    start_frame_time = time.time()
+                    clock = event_clock(
+                        video_stream.elapsed_seconds(frame_idx) if prerecorded else None, capture_start
+                    )
 
                     # 1. Detección vehicular y de personas con YOLO
                     vehicles, persons = self.detector.detect_traffic(frame)
@@ -168,6 +174,8 @@ class TrafficSensePipeline:
 
                     # 3. Conteo por cruce de línea virtual
                     crossing_events = self.line_counter.process_tracks(tracks)
+                    for event in crossing_events:
+                        event.update(clock)
                     if save_db and self.active_session_id:
                         for ev in crossing_events:
                             ev["sesion_id"] = self.active_session_id
@@ -178,15 +186,18 @@ class TrafficSensePipeline:
                     moto_tracks = [t for t in tracks if t["class_name"] == "motorcycle"]
                     helmet_dets = self.detector.detect_helmets(frame) if self.detector.has_helmet_model else None
                     new_alerts = self.helmet_rule.evaluate_frame(moto_tracks, persons, helmet_dets)
+                    if save_db and self.active_session_id and self.helmet_rule.changed_decisions:
+                        self.db.save_helmet_decisions(self.active_session_id, self.helmet_rule.changed_decisions)
 
                     # 5. Persistencia de alertas y guardado de recortes JPG de evidencia
                     if new_alerts:
                         for alert in new_alerts:
+                            alert.update(clock)
                             now_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                             crop_filename = f"evidencia_sesion{self.active_session_id or 0}_id{alert['track_id']}_{now_stamp}.jpg"
                             crop_path = self.evidence_dir / crop_filename
 
-                            saved = save_evidence_crop(
+                            saved = save_db and save_evidence_crop(
                                 frame=frame,
                                 bbox=alert["moto_ext_bbox"],
                                 save_path=crop_path,
@@ -221,11 +232,9 @@ class TrafficSensePipeline:
                         # Determinar estado de casco para coloreado
                         hlm_state = None
                         if c_name == "motorcycle":
-                            history = list(self.helmet_rule.track_history.get(tid, []))
-                            if history:
-                                last_state = history[-1].get("state")
-                                if last_state in ("helmet", "no_helmet"):
-                                    hlm_state = last_state
+                            hlm_state = {"con_casco": "helmet", "sin_casco": "no_helmet"}.get(
+                                self.helmet_rule.decisions.get(tid)
+                            )
 
                         color = get_class_color(c_name, hlm_state)
                         label = f"ID #{tid} | {c_name} {conf:.2f}"
@@ -233,6 +242,8 @@ class TrafficSensePipeline:
                             label += " [SIN CASCO]"
                         elif hlm_state == "helmet":
                             label += " [CASCO OK]"
+                        elif c_name == "motorcycle" and self.detector.has_helmet_model:
+                            label += " [INDETERMINADO]"
 
                         annotated = draw_bounding_box(annotated, bbox, label, color)
 
@@ -268,6 +279,8 @@ class TrafficSensePipeline:
 
                     frame_count += 1
 
+                    compliant = len(self.helmet_rule.compliant_moto_ids)
+                    confirmed = compliant + len(self.helmet_rule.alerted_moto_ids)
                     stats = {
                         "frame_idx": frame_idx,
                         "fps": round(self.current_fps, 1),
@@ -280,7 +293,11 @@ class TrafficSensePipeline:
                         "sentido_in": self.line_counter.counts_by_direction.get("Entrada", 0),
                         "sentido_out": self.line_counter.counts_by_direction.get("Salida", 0),
                         "detector_casco": status_str,
-                        "nuevas_alertas": new_alerts
+                        "nuevas_alertas": new_alerts,
+                        "cruces": crossing_events,
+                        "casco_confirmados": confirmed,
+                        "casco_con": compliant,
+                        "casco_indeterminados": len(self.helmet_rule.decisions) - confirmed,
                     }
 
                     yield annotated, stats
@@ -299,6 +316,18 @@ class TrafficSensePipeline:
                 )
 
 
+def event_clock(video_seconds: Optional[float], capture_start: Optional[datetime]) -> dict:
+    timestamp = datetime.now() if video_seconds is None else (
+        capture_start + timedelta(seconds=video_seconds) if capture_start else None
+    )
+    return {
+        "video_segundos": video_seconds,
+        "fecha": timestamp.strftime("%Y-%m-%d") if timestamp else "",
+        "hora": timestamp.strftime("%H:%M:%S") if timestamp else "",
+        "hora_franja": timestamp.strftime("%H:00") if timestamp else "",
+    }
+
+
 def run_cli() -> None:
     """Función de entrada por línea de comandos."""
     parser = argparse.ArgumentParser(description="TrafficSense - Pipeline de visión por computadora")
@@ -308,17 +337,20 @@ def run_cli() -> None:
     parser.add_argument("--save-db", action="store_true", help="Guardar estadísticas y alertas en SQLite")
     parser.add_argument("--max-frames", type=int, default=None, help="Límite máximo de cuadros a procesar")
     parser.add_argument("--display", action="store_true", help="Mostrar ventana OpenCV en vivo")
+    parser.add_argument("--capture-start", type=datetime.fromisoformat, help="Inicio de captura ISO 8601")
 
     args = parser.parse_args()
 
     pipeline = TrafficSensePipeline(config_path=args.config)
-    print(f"[*] Iniciando TrafficSense sobre fuente: {args.source}")
+    status = "ACTIVO" if pipeline.detector.has_helmet_model else "SIN_MODELO_CASCO"
+    print(f"[*] Iniciando TrafficSense sobre fuente: {args.source} | Casco: {status}")
 
     for frame_annotated, stats in pipeline.process_stream(
         source=args.source,
         save_db=args.save_db,
         output_video_path=args.output,
-        max_frames=args.max_frames
+        max_frames=args.max_frames,
+        capture_start=args.capture_start,
     ):
         if stats["frame_idx"] % 30 == 0:
             print(

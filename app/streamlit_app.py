@@ -5,9 +5,16 @@ Proporciona dos pestañas operativas:
 2. '⚙️ Configuración e Historial': calibración de línea virtual, auditoría y exportación CSV.
 """
 
+import sys
 from datetime import datetime
 from pathlib import Path
 import time
+
+# Asegurar que la raíz del proyecto esté en sys.path para Streamlit
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import cv2
 import numpy as np
 import pandas as pd
@@ -87,6 +94,20 @@ def get_system_components():
 config, db = get_system_components()
 status_info = get_helmet_model_status(config)
 
+
+def show_helmet_kpis(metric, details, compliant, confirmed, unknown):
+    value = f"{100 * compliant / confirmed:.1f}%" if confirmed else "Sin datos suficientes"
+    coverage = f"{100 * confirmed / (confirmed + unknown):.1f}%" if confirmed + unknown else "—"
+    metric.metric("Cumplimiento estimado por moto", value)
+    details.caption(f"Evaluadas: {confirmed} · Indeterminadas: {unknown} · Cobertura: {coverage}")
+
+
+def alert_time(alert):
+    if alert["hora"]:
+        return alert["hora"]
+    seconds = alert.get("video_segundos")
+    return f"{seconds:.1f} s del video" if seconds is not None else "Hora desconocida"
+
 # ==============================================================================
 # BARRA LATERAL (SIDEBAR)
 # ==============================================================================
@@ -142,6 +163,16 @@ with tab_monitor:
         else:
             video_path_to_process = selected_source_type
 
+        capture_text = st.text_input(
+            "Inicio de captura (opcional, ISO 8601)",
+            placeholder="2026-12-04T08:00:00-05:00",
+        )
+        capture_start = None
+        if capture_text.strip():
+            try:
+                capture_start = datetime.fromisoformat(capture_text.strip())
+            except ValueError:
+                st.error("Ingresa el inicio de captura en formato ISO 8601.")
         col_btn1, col_btn2 = st.columns(2)
         start_processing = col_btn1.button("▶ Iniciar Procesamiento", use_container_width=True, type="primary")
         stop_processing = col_btn2.button("⏹ Detener", use_container_width=True)
@@ -160,9 +191,11 @@ with tab_monitor:
         with kpi_col2:
             kpi_alertas = st.empty()
             kpi_cumplimiento = st.empty()
+            kpi_cobertura = st.empty()
 
         # Gráfico horario
-        st.subheader("Flujo Vehicular por Hora")
+        st.subheader("Flujo vehicular")
+        chart_label = st.empty()
         chart_placeholder = st.empty()
 
         # Galería de evidencias recientes
@@ -174,7 +207,10 @@ with tab_monitor:
     kpi_vehiculos.metric("Vehículos Totales", initial_kpis["total_vehiculos"])
     kpi_motos.metric("Motocicletas", initial_kpis["total_motos"])
     kpi_alertas.metric("Alertas sin Casco", initial_kpis["total_sin_casco"])
-    kpi_cumplimiento.metric("% Cumplimiento", f"{initial_kpis['cumplimiento_pct']}%")
+    helmet_counts = db.get_helmet_kpis()
+    compliant = helmet_counts.get("con_casco", 0)
+    show_helmet_kpis(kpi_cumplimiento, kpi_cobertura, compliant,
+                     compliant + helmet_counts.get("sin_casco", 0), helmet_counts.get("indeterminado", 0))
 
     # Renderizado de gráfico inicial
     df_hourly = db.get_hourly_counts()
@@ -184,12 +220,15 @@ with tab_monitor:
         chart_placeholder.info("Aún no hay datos de cruce registrados en la base de datos.")
 
     # Ejecución del bucle de procesamiento en vivo si se pulsa 'Iniciar'
-    if start_processing and video_path_to_process:
+    if start_processing and video_path_to_process and (not capture_text.strip() or capture_start):
         pipeline = TrafficSensePipeline(config=config)
+        chart_label.caption("Hora de captura" if capture_start else "Minuto transcurrido del video")
+        chart_placeholder.info("Esperando el primer cruce de la sesión.")
 
         for frame_annotated, stats in pipeline.process_stream(
             source=video_path_to_process,
-            save_db=True
+            save_db=True,
+            capture_start=capture_start,
         ):
             # Convertir frame BGR a RGB para renderizar en Streamlit
             frame_rgb = cv2.cvtColor(frame_annotated, cv2.COLOR_BGR2RGB)
@@ -200,10 +239,13 @@ with tab_monitor:
             kpi_motos.metric("Motocicletas", stats["motos_contadas"])
             kpi_alertas.metric("Alertas sin Casco", stats["total_alertas"])
             
-            total_motos = stats["motos_contadas"]
-            motos_sin_casco = stats["total_alertas"]
-            cumpl_pct = round(((total_motos - motos_sin_casco) / max(1, total_motos)) * 100.0, 1) if status_info["available"] else 0.0
-            kpi_cumplimiento.metric("% Cumplimiento", f"{cumpl_pct}%" if status_info["available"] else "N/A")
+            show_helmet_kpis(kpi_cumplimiento, kpi_cobertura, stats["casco_con"],
+                             stats["casco_confirmados"], stats["casco_indeterminados"])
+            if stats["cruces"]:
+                flow = db.get_hourly_counts(pipeline.active_session_id, elapsed=capture_start is None)
+                chart_placeholder.bar_chart(
+                    flow.pivot(index="hora_franja", columns="tipo_vehiculo", values="cantidad").fillna(0)
+                )
 
             # Barra de telemetría inferior
             telemetry_placeholder.caption(
@@ -221,9 +263,9 @@ with tab_monitor:
                         with cols_gal[idx]:
                             ruta = al.get("ruta_evidencia")
                             if ruta and Path(ruta).is_file():
-                                st.image(str(ruta), caption=f"ID #{al['track_id']} - {al['hora']}")
+                                st.image(str(ruta), caption=f"ID #{al['track_id']} - {alert_time(al)}")
                             else:
-                                st.write(f"ID #{al['track_id']} ({al['hora']})")
+                                st.write(f"ID #{al['track_id']} ({alert_time(al)})")
 
             if stop_processing:
                 break

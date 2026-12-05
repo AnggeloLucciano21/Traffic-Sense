@@ -39,6 +39,8 @@ class HelmetInfractionRule:
         # Conjuntos de deduplicación para emitir una única alerta o registro por motocicleta
         self.alerted_moto_ids: Set[int] = set()
         self.compliant_moto_ids: Set[int] = set()
+        self.decisions: Dict[int, str] = {}
+        self.changed_decisions: Dict[int, str] = {}
 
         # Almacén de alertas emitidas
         self.emitted_alerts: List[Dict[str, Any]] = []
@@ -54,6 +56,8 @@ class HelmetInfractionRule:
         self.track_history.clear()
         self.alerted_moto_ids.clear()
         self.compliant_moto_ids.clear()
+        self.decisions.clear()
+        self.changed_decisions.clear()
         self.emitted_alerts.clear()
 
     def associate_riders_to_motorcycles(
@@ -113,6 +117,7 @@ class HelmetInfractionRule:
             Lista de nuevas alertas de infracción confirmadas en este fotograma.
         """
         new_alerts: List[Dict[str, Any]] = []
+        self.changed_decisions.clear()
 
         # 1. Asociar personas a motocicletas
         associations = self.associate_riders_to_motorcycles(motorcycle_tracks, person_detections)
@@ -125,6 +130,10 @@ class HelmetInfractionRule:
             moto_bbox = moto.get("curr_bbox") or moto.get("bbox")
             occupants = associations.get(moto_id, [])
             num_occupants = len(occupants)
+            if moto_bbox is None:
+                continue
+            if moto_id not in self.decisions:
+                self._record_decision(moto_id, "indeterminado")
 
             if moto_id not in self.track_history:
                 self.track_history[moto_id] = deque(maxlen=self.window_size_frames)
@@ -139,55 +148,49 @@ class HelmetInfractionRule:
                 # No se emite ninguna alerta inventada
                 continue
 
-            # CASO B: Sin ocupantes detectados sobre la moto
-            if num_occupants == 0:
-                self.track_history[moto_id].append({
-                    "state": "sin_ocupantes",
-                    "confidence": 0.0,
-                    "occupants": 0
-                })
-                continue
-
-            # CASO C: Modelo activo y ocupantes presentes -> Evaluar cabezas
-            frame_state = "helmet"
+            # Evaluar las cabezas de los ocupantes detectados.
+            frame_state = "helmet" if occupants else "unknown"
             min_conf = 1.0
             found_no_helmet = False
+            matches = {index: [] for index in range(num_occupants)}
+            for detection in helmet_detections:
+                box = detection.get("bbox")
+                if not box or detection.get("class_name") not in ("helmet", "no_helmet"):
+                    continue
+                x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                candidates = []
+                for index, occupant in enumerate(occupants):
+                    roi = occupant["head_roi"]
+                    overlap = compute_iou(box, roi)
+                    if (roi[0] <= x <= roi[2] and roi[1] <= y <= roi[3]) or overlap >= 0.20:
+                        candidates.append((overlap, index))
+                candidates.sort(reverse=True)
+                if candidates and (len(candidates) == 1 or candidates[0][0] > candidates[1][0]):
+                    matches[candidates[0][1]].append(detection)
 
-            for occ in occupants:
-                head_roi = occ["head_roi"]
+            for detections in matches.values():
                 occ_state = "unknown"
                 best_match_conf = 0.0
 
-                for h in helmet_detections:
-                    h_box = h.get("bbox", [])
-                    if not h_box:
-                        continue
-
-                    # Coincidencia si el centro de la detección de casco cae en Head ROI o IoU >= 0.20
-                    h_center = ((h_box[0] + h_box[2]) / 2.0, (h_box[1] + h_box[3]) / 2.0)
-                    in_roi = (head_roi[0] <= h_center[0] <= head_roi[2] and
-                              head_roi[1] <= h_center[1] <= head_roi[3])
-                    iou = compute_iou(h_box, head_roi)
-
-                    if in_roi or iou >= 0.20:
-                        cls_name = h.get("class_name", "").lower()
-                        conf = float(h.get("confidence", 0.0))
-                        if conf > best_match_conf:
-                            best_match_conf = conf
-                            occ_state = cls_name
+                if detections:
+                    best = max(detections, key=lambda item: float(item["confidence"]))
+                    occ_state = best["class_name"]
+                    best_match_conf = float(best["confidence"])
 
                 if occ_state == "no_helmet":
                     found_no_helmet = True
                     min_conf = min(min_conf, best_match_conf)
                 elif occ_state == "helmet":
                     min_conf = min(min_conf, best_match_conf)
+                else:
+                    frame_state = "unknown"
 
             if found_no_helmet:
                 frame_state = "no_helmet"
 
             self.track_history[moto_id].append({
                 "state": frame_state,
-                "confidence": min_conf,
+                "confidence": min_conf if frame_state != "unknown" else 0.0,
                 "occupants": num_occupants
             })
 
@@ -197,8 +200,10 @@ class HelmetInfractionRule:
             helmet_votes = sum(1 for vote in history if vote["state"] == "helmet")
 
             # Regla de confirmación de infracción
-            if no_helmet_votes >= self.min_confirm_frames and moto_id not in self.alerted_moto_ids:
+            if frame_state == "no_helmet" and no_helmet_votes >= self.min_confirm_frames and moto_id not in self.alerted_moto_ids:
                 self.alerted_moto_ids.add(moto_id)
+                self.compliant_moto_ids.discard(moto_id)
+                self._record_decision(moto_id, "sin_casco")
                 avg_conf = sum(v["confidence"] for v in history if v["state"] == "no_helmet") / max(1, no_helmet_votes)
                 
                 now = datetime.now()
@@ -218,7 +223,13 @@ class HelmetInfractionRule:
                 new_alerts.append(alert_info)
 
             # Regla de confirmación de cumplimiento
-            elif helmet_votes >= self.min_confirm_frames and moto_id not in self.compliant_moto_ids:
+            elif (frame_state == "helmet" and helmet_votes >= self.min_confirm_frames
+                  and self.decisions[moto_id] == "indeterminado"):
                 self.compliant_moto_ids.add(moto_id)
+                self._record_decision(moto_id, "con_casco")
 
         return new_alerts
+
+    def _record_decision(self, moto_id: int, state: str) -> None:
+        self.decisions[moto_id] = state
+        self.changed_decisions[moto_id] = state
